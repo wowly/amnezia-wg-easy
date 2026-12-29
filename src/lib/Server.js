@@ -19,50 +19,47 @@ const {
   getRouterParam,
   toNodeListener,
   readBody,
+  sendRedirect,
   setHeader,
   serveStatic,
 } = require('h3');
 
 const WireGuard = require('../services/WireGuard');
+const renderLogin = require('./LoginPage');
+const config = require('../config');
 
-const {
-  PORT,
-  WEBUI_HOST,
-  RELEASE,
-  PASSWORD_HASH,
-  MAX_AGE,
-  LANG,
-  UI_TRAFFIC_STATS,
-  UI_CHART_TYPE,
-  WG_ENABLE_ONE_TIME_LINKS,
-  UI_ENABLE_SORT_CLIENTS,
-  WG_ENABLE_EXPIRES_TIME,
-  ENABLE_PROMETHEUS_METRICS,
-  PROMETHEUS_METRICS_PASSWORD,
-  DICEBEAR_TYPE,
-  USE_GRAVATAR,
-} = require('../config');
+const noStore = defineEventHandler((event) => {
+  setHeader(event, 'Cache-Control', 'private, no-store');
+});
 
-const requiresPassword = !!PASSWORD_HASH;
-const requiresPrometheusPassword = !!PROMETHEUS_METRICS_PASSWORD;
+const notFound = (event) => {
+  event.node.res.statusCode = 404;
+  return 'Not Found';
+};
 
-/**
- * Checks if `password` matches the PASSWORD_HASH.
- *
- * If environment variable is not set, the password is always invalid.
- *
- * @param {string} password String to test
- * @returns {boolean} true if matching environment, otherwise false
- */
-const isPasswordValid = (password, hash) => {
-  if (typeof password !== 'string') {
-    return false;
-  }
-  if (hash) {
-    return bcrypt.compareSync(password, hash);
-  }
+const isPasswordValid = (password, hash) => typeof password === 'string' && !!hash && bcrypt.compareSync(password, hash);
 
-  return false;
+// Metrics have their own listener and never install the dashboard session middleware.
+const createMetricsApp = (passwordHash) => {
+  const app = createApp();
+  app.use(noStore);
+  const metrics = (json) => defineEventHandler(async (event) => {
+    if (passwordHash && !isPasswordValid(basicAuth(event.node.req)?.pass, passwordHash)) {
+      event.node.res.statusCode = 401;
+      setHeader(event, 'WWW-Authenticate', 'Basic realm="Metrics"');
+      return { error: 'Unauthorized' };
+    }
+    setHeader(event, 'Content-Type', json ? 'application/json' : 'text/plain');
+    return json ? WireGuard.getMetricsJSON() : WireGuard.getMetrics();
+  });
+
+  const router = createRouter();
+  router
+    .get('/metrics', metrics(false))
+    .get('/metrics/json', metrics(true));
+  app.use(router);
+  app.use(defineEventHandler(notFound));
+  return app;
 };
 
 const cronJobEveryMinute = async () => {
@@ -72,15 +69,105 @@ const cronJobEveryMinute = async () => {
 
 module.exports = class Server {
 
-  constructor() {
+  constructor(settings = config) {
+    const {
+      PORT,
+      WEBUI_HOST,
+      RELEASE,
+      PASSWORD_HASH,
+      MAX_AGE,
+      LANG,
+      UI_TRAFFIC_STATS,
+      UI_CHART_TYPE,
+      WG_ENABLE_ONE_TIME_LINKS,
+      UI_ENABLE_SORT_CLIENTS,
+      WG_ENABLE_EXPIRES_TIME,
+      ENABLE_PROMETHEUS_METRICS,
+      PROMETHEUS_ALLOW_PUBLIC,
+      PROMETHEUS_PORT,
+      PROMETHEUS_METRICS_PASSWORD,
+      DICEBEAR_TYPE,
+      USE_GRAVATAR,
+    } = settings;
+
+    const requiresPassword = !!PASSWORD_HASH;
+
+    this.port = PORT;
+    this.host = WEBUI_HOST;
     const app = createApp();
     this.app = app;
 
+    if (ENABLE_PROMETHEUS_METRICS === 'true') {
+      if (PROMETHEUS_METRICS_PASSWORD || PROMETHEUS_ALLOW_PUBLIC) {
+        this.metricsApp = createMetricsApp(PROMETHEUS_METRICS_PASSWORD);
+        this.metricsPort = PROMETHEUS_PORT;
+      } else {
+        // eslint-disable-next-line no-console
+        console.warn('Metrics disabled. Set PROMETHEUS_METRICS_PASSWORD or explicitly set PROMETHEUS_ALLOW_PUBLIC=true.');
+      }
+    }
+
+    app.use(noStore);
     app.use(fromNodeMiddleware(expressSession({
       secret: crypto.randomBytes(256).toString('hex'),
-      resave: true,
-      saveUninitialized: true,
+      resave: false,
+      saveUninitialized: false,
     })));
+
+    const login = (html) => defineEventHandler(async (event) => {
+      const { password, remember } = await readBody(event) || {};
+      if (!isPasswordValid(password, PASSWORD_HASH)) {
+        event.node.res.statusCode = 401;
+        if (html) return renderLogin(true);
+        return { error: 'Incorrect Password' };
+      }
+
+      const { session } = event.node.req;
+      if (MAX_AGE > 0 && remember) session.cookie.maxAge = MAX_AGE;
+      session.authenticated = true;
+      if (html) return sendRedirect(event, './', 303);
+      return { success: true };
+    });
+
+    const publicRouter = createRouter();
+    app.use(publicRouter);
+    publicRouter
+      .post('/', login(true))
+      .post('/api/session', login(false))
+      .get('/cnf/:clientOneTimeLink', defineEventHandler(async (event) => {
+        if (WG_ENABLE_ONE_TIME_LINKS === 'false') {
+          return;
+        }
+        const clientOneTimeLink = getRouterParam(event, 'clientOneTimeLink');
+        const clients = await WireGuard.getClients();
+        const client = clients.find((client) => client.oneTimeLink === clientOneTimeLink);
+        if (!client) return;
+        const clientId = client.id;
+        const config = await WireGuard.getClientConfiguration({ clientId });
+        await WireGuard.eraseOneTimeLink({ clientId });
+        setHeader(event, 'Content-Disposition', `attachment; filename="${clientOneTimeLink}.conf"`);
+        setHeader(event, 'Content-Type', 'text/plain');
+        return config;
+      }));
+
+    // All remaining routes and files belong to the authenticated UI.
+    app.use(defineEventHandler((event) => {
+      const { req, res } = event.node;
+      if (!requiresPassword || req.session.authenticated) return;
+
+      const [path] = event.path.split('?');
+      if (path.startsWith('/api/')) {
+        if (isPasswordValid(req.headers.authorization, PASSWORD_HASH)) return;
+        res.statusCode = 401;
+        return { error: 'Unauthorized' };
+      }
+
+      if (['GET', 'HEAD'].includes(event.method) && ['/', '/index.html'].includes(path)) {
+        return renderLogin(false);
+      }
+
+      return notFound(event);
+    }));
 
     const router = createRouter();
     app.use(router);
@@ -131,98 +218,16 @@ module.exports = class Server {
         return {
           dicebear: DICEBEAR_TYPE,
           gravatar: USE_GRAVATAR,
-        }
+        };
       }))
 
       // Authentication
-      .get('/api/session', defineEventHandler((event) => {
-        const authenticated = requiresPassword
-          ? !!(event.node.req.session && event.node.req.session.authenticated)
-          : true;
-
+      .get('/api/session', defineEventHandler(() => {
         return {
           requiresPassword,
-          authenticated,
+          authenticated: true,
         };
       }))
-      .get('/cnf/:clientOneTimeLink', defineEventHandler(async (event) => {
-        if (WG_ENABLE_ONE_TIME_LINKS === 'false') {
-          throw createError({
-            status: 404,
-            message: 'Invalid state',
-          });
-        }
-        const clientOneTimeLink = getRouterParam(event, 'clientOneTimeLink');
-        const clients = await WireGuard.getClients();
-        const client = clients.find((client) => client.oneTimeLink === clientOneTimeLink);
-        if (!client) return;
-        const clientId = client.id;
-        const config = await WireGuard.getClientConfiguration({ clientId });
-        await WireGuard.eraseOneTimeLink({ clientId });
-        setHeader(event, 'Content-Disposition', `attachment; filename="${clientOneTimeLink}.conf"`);
-        setHeader(event, 'Content-Type', 'text/plain');
-        return config;
-      }))
-      .post('/api/session', defineEventHandler(async (event) => {
-        const { password, remember } = await readBody(event);
-
-        if (!requiresPassword) {
-          // if no password is required, the API should never be called.
-          // Do not automatically authenticate the user.
-          throw createError({
-            status: 401,
-            message: 'Invalid state',
-          });
-        }
-
-        if (!isPasswordValid(password, PASSWORD_HASH)) {
-          throw createError({
-            status: 401,
-            message: 'Incorrect Password',
-          });
-        }
-
-        if (MAX_AGE && remember) {
-          event.node.req.session.cookie.maxAge = MAX_AGE;
-        }
-        event.node.req.session.authenticated = true;
-        event.node.req.session.save();
-
-        debug(`New Session: ${event.node.req.session.id}`);
-
-        return { success: true };
-      }));
-
-    // WireGuard
-    app.use(
-      fromNodeMiddleware((req, res, next) => {
-        if (!requiresPassword || !req.url.startsWith('/api/')) {
-          return next();
-        }
-
-        if (req.session && req.session.authenticated) {
-          return next();
-        }
-
-        if (req.url.startsWith('/api/') && req.headers['authorization']) {
-          if (isPasswordValid(req.headers['authorization'], PASSWORD_HASH)) {
-            return next();
-          }
-          return res.status(401).json({
-            error: 'Incorrect Password',
-          });
-        }
-
-        return res.status(401).json({
-          error: 'Not Logged In',
-        });
-      }),
-    );
-
-    const router2 = createRouter();
-    app.use(router2);
-
-    router2
       .delete('/api/session', defineEventHandler((event) => {
         const sessionId = event.node.req.session.id;
 
@@ -345,55 +350,7 @@ module.exports = class Server {
       });
     };
 
-    // Check Prometheus credentials
-    app.use(
-      fromNodeMiddleware((req, res, next) => {
-        if (!requiresPrometheusPassword || !req.url.startsWith('/metrics')) {
-          return next();
-        }
-        const user = basicAuth(req);
-        if (!user) {
-          res.statusCode = 401;
-          return { error: 'Not Logged In' };
-        }
-        if (user.pass) {
-          if (isPasswordValid(user.pass, PROMETHEUS_METRICS_PASSWORD)) {
-            return next();
-          }
-          res.statusCode = 401;
-          return { error: 'Incorrect Password' };
-        }
-        res.statusCode = 401;
-        return { error: 'Not Logged In' };
-      }),
-    );
-
-    // Prometheus Metrics API
-    const routerPrometheusMetrics = createRouter();
-    app.use(routerPrometheusMetrics);
-
-    // Prometheus Routes
-    routerPrometheusMetrics
-      .get('/metrics', defineEventHandler(async (event) => {
-        setHeader(event, 'Content-Type', 'text/plain');
-        if (ENABLE_PROMETHEUS_METRICS === 'true') {
-          return WireGuard.getMetrics();
-        }
-        return '';
-      }))
-      .get('/metrics/json', defineEventHandler(async (event) => {
-        setHeader(event, 'Content-Type', 'application/json');
-        if (ENABLE_PROMETHEUS_METRICS === 'true') {
-          return WireGuard.getMetricsJSON();
-        }
-        return '';
-      }));
-
-    // backup_restore
-    const router3 = createRouter();
-    app.use(router3);
-
-    router3
+    router
       .get('/api/wireguard/backup', defineEventHandler(async (event) => {
         const config = await WireGuard.backupConfiguration();
         setHeader(event, 'Content-Disposition', 'attachment; filename="wg0.json"');
@@ -407,7 +364,7 @@ module.exports = class Server {
       }));
 
     // Static assets
-    const publicDir = '/app/www';
+    const publicDir = resolve(__dirname, '../www');
     app.use(
       defineEventHandler((event) => {
         return serveStatic(event, {
@@ -437,9 +394,15 @@ module.exports = class Server {
         });
       }),
     );
+  }
 
-    createServer(toNodeListener(app)).listen(PORT, WEBUI_HOST);
-    debug(`Listening on http://${WEBUI_HOST}:${PORT}`);
+  start() {
+    createServer(toNodeListener(this.app)).listen(this.port, this.host);
+    debug(`Listening on http://${this.host}:${this.port}`);
+    if (this.metricsApp) {
+      createServer(toNodeListener(this.metricsApp)).listen(this.metricsPort, this.host);
+      debug(`Metrics listening on http://${this.host}:${this.metricsPort}`);
+    }
 
     cronJobEveryMinute();
   }

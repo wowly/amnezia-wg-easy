@@ -16,6 +16,11 @@ class API {
         : undefined,
     });
 
+    if (res.status === 401) {
+      window.location.reload();
+      throw new Error('Unauthorized');
+    }
+
     if (res.status === 204) {
       return undefined;
     }
@@ -40,13 +45,6 @@ class API {
     return this.call({
       method: 'get',
       path: '/lang',
-    });
-  }
-
-  async getRememberMeEnabled() {
-    return this.call({
-      method: 'get',
-      path: '/remember-me',
     });
   }
 
@@ -89,14 +87,6 @@ class API {
     return this.call({
       method: 'get',
       path: '/session',
-    });
-  }
-
-  async createSession({ password, remember }) {
-    return this.call({
-      method: 'post',
-      path: '/session',
-      body: { password, remember },
     });
   }
 
