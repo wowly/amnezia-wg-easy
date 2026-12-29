@@ -1,9 +1,9 @@
-# AmnewziaWG Easy
+# AmneziaWG Easy
 
-You have found the easiest way to install & manage WireGuard on any Linux host!
+Run an AmneziaWG server in Docker and manage VPN clients from a web dashboard.
 
 <p align="center">
-  <img src="./assets/screenshot.png" width="802" alt="screenshot"/>
+  <img src="./assets/screenshot.png" width="802" alt="Client dashboard after sign-in"/>
 </p>
 
 ## Features
@@ -18,10 +18,11 @@ You have found the easiest way to install & manage WireGuard on any Linux host!
 * Gravatar support or random avatars.
 * Automatic Light / Dark Mode
 * Multilanguage Support
+* [Standalone sign-in page and password-protected dashboard](#web-ui-and-api-access)
 * Traffic Stats (default off)
 * One Time Links (default off)
 * Client Expiry (default off)
-* Prometheus metrics support
+* [Prometheus metrics](#prometheus-metrics) with configurable access and a dedicated port
 
 ### Features added in this fork
 
@@ -52,14 +53,21 @@ And log in again.
 
 ### 2. Run AmneziaWG Easy
 
-To automatically install & run wg-easy, simply run:
+First [generate a bcrypt hash](./How_to_generate_an_bcrypt_hash.md). Replace
+`YOUR_SERVER_IP` with your public IP or DNS name and `YOUR_ADMIN_PASSWORD_HASH`
+with the full hash. Keep the single quotes around the hash.
+
+**The Web UI requires a valid bcrypt hash by default.** Replace the placeholder
+before starting the container. A missing, empty or malformed hash leaves the
+dashboard and API offline. The VPN and independently configured Prometheus
+server can still run. See [Web UI and API access](#web-ui-and-api-access).
 
 ```bash
-  docker run -d \
+docker run -d \
   --name=amnezia-wg-easy \
   -e LANG=en \
-  -e WG_HOST=<🚨YOUR_SERVER_IP> \
-  -e PASSWORD_HASH=<🚨YOUR_ADMIN_PASSWORD_HASH> \
+  -e WG_HOST=YOUR_SERVER_IP \
+  -e PASSWORD_HASH='YOUR_ADMIN_PASSWORD_HASH' \
   -e PORT=51821 \
   -e WG_PORT=51820 \
   -e AWG_PROTOCOL_VERSION=3 \
@@ -77,21 +85,154 @@ To automatically install & run wg-easy, simply run:
   ghcr.io/wowly/amnezia-wg-easy
 ```
 
-> 💡 Replace `YOUR_SERVER_IP` with your WAN IP, or a Dynamic DNS hostname.
->
-> 💡 Replace `YOUR_ADMIN_PASSWORD_HASH` with a bcrypt password hash to log in on the Web UI.
-> See [How_to_generate_an_bcrypt_hash.md](./How_to_generate_an_bcrypt_hash.md) for know how generate the hash.
+The example stores configuration files in `~/.amnezia-wg-easy`. With
+[Docker Compose](./docker-compose.yml), replace the placeholders in `.env`
+before starting the service. Compose stores configuration files in `./config`.
+
+The root `npm start` and `npm run sudostart` scripts pass the exported
+`PASSWORD_HASH` and `DISABLE_AUTH` environment variables to Docker. When
+running from `src/`, `npm run serve-with-password` uses the exported
+`PASSWORD_HASH` and forces `DISABLE_AUTH=false`.
+
+The Web UI serves HTTP on TCP port `51821` by default. Both examples publish
+this port on all host interfaces. Restrict access to a trusted network or use
+an HTTPS reverse proxy and block direct external access to the HTTP port.
 
 The run examples and supplied `.env` enable AmneziaWG 3.1 with random trailers
 and disabled cookie replies. **Disabling cookies also disables the built-in
 handshake-flood protection under load.** See the [3.1 option details below](#amneziawg-31-options).
-Docker Compose reads these settings from `.env` through `env_file`.
 
-The Web UI will now be available on `http://0.0.0.0:51821`.
+## Web UI and API access
 
-The Prometheus metrics will now be available on `http://0.0.0.0:51821/metrics`. Grafana dashboard [21733](https://grafana.com/grafana/dashboards/21733-wireguard/)
+At startup the server checks the format of `PASSWORD_HASH` before opening
+the Web UI port. The same port serves the management API and client
+download links. If it stays closed, check the container logs for
+`Web UI and API disabled`, correct the settings and recreate the container.
+The log identifies the setting without printing its value.
 
-> 💡 Your configuration files will be saved in `~/.amnezia-wg-easy`
+| `PASSWORD_HASH` | `DISABLE_AUTH` | Web UI and API |
+| --- | --- | --- |
+| Valid bcrypt hash | Any value | Password required |
+| Missing or empty | Unset or any value except `true` | Port closed |
+| Missing or empty | `true` | Open without authentication |
+| Malformed, including the example placeholder | Any value | Port closed |
+
+For intentional passwordless access on a trusted network, replace the
+existing assignments in `.env` with the following lines.
+
+```dotenv
+PASSWORD_HASH=
+DISABLE_AUTH=true
+```
+
+**Anyone who can reach this port can then manage VPN clients and download
+backups containing private keys.** This setting does not change Prometheus
+access. To restore authentication, set a valid hash and remove `DISABLE_AUTH`
+or set it to `false`.
+
+With a valid `PASSWORD_HASH`, open `/` or `/index.html` to sign in. The server
+returns a standalone form with no product name, dashboard assets or external
+requests. `LANG` selects the language, including the incorrect password message.
+English is the default.
+
+| Request without a session or API credentials | Response with `PASSWORD_HASH` set |
+| --- | --- |
+| `GET /` or `GET /index.html` | `200` with the sign-in form |
+| `POST /` | `303` back to the dashboard on success, `401` with the form on failure |
+| Dashboard scripts, stylesheets, logos, icons and manifest | `404` |
+| `POST /api/session` | `200` with a session cookie on success, `401` on failure |
+| Other `/api/*` requests, including `GET /api/session` and `GET /api/release` | `401` |
+
+After sign-in the browser loads the dashboard and its assets. **Remember me**
+appears when `MAX_AGE` is positive. Selecting it sets the cookie lifetime in
+minutes. Otherwise the browser receives a session cookie. **Logout** invalidates
+the session and reloads the sign-in page. Restarting the server clears all
+sessions, including remembered ones.
+
+API clients can send `{"password":"<password>","remember":false}` as JSON to
+`POST /api/session`, reuse the returned cookie and sign out with
+`DELETE /api/session`. Existing integrations can also send the admin password
+directly in the `Authorization` header for protected API requests. This header
+does not grant access to dashboard files or Prometheus metrics.
+
+If `WG_ENABLE_ONE_TIME_LINKS=true`, anyone with a valid `/cnf/<token>` link
+can download that client's configuration without signing in. Treat the URL
+as a secret. Links start with a five-minute lifetime. After a download, the
+server sets expiry to ten seconds later. Cleanup runs once a minute, so a
+link can still work after the first download or the stated expiry time.
+
+## Prometheus metrics
+
+**Metrics are off by default.** Only `ENABLE_PROMETHEUS_METRICS=true` can
+start the metrics server. Leaving it unset, empty or `false` keeps the
+listener closed even if you set a port, a password or public access.
+
+Metrics use a dedicated HTTP port (`9091` by default). It serves only
+`GET /metrics` (Prometheus text) and `GET /metrics/json` (JSON). The dashboard
+port, when running, returns `404` for both paths, even after sign-in. The metrics
+server ignores dashboard cookies, `DISABLE_AUTH` and `PASSWORD_HASH`. Signing in or out has no
+effect on metric collection.
+
+| `ENABLE_PROMETHEUS_METRICS` | `PROMETHEUS_METRICS_PASSWORD` | `PROMETHEUS_ALLOW_PUBLIC` | Result |
+| --- | --- | --- | --- |
+| Unset or any value except `true` | Any | Any | No metrics listener |
+| `true` | Unset or empty | `false` (default) | No metrics listener. The server logs a warning. |
+| `true` | Unset or empty | `true` | Anonymous access |
+| `true` | Set | Any | Basic Auth required. Missing or invalid credentials return `401`. |
+
+### Public metrics with a password-protected dashboard
+
+Keep your dashboard's `PASSWORD_HASH`, leave `PROMETHEUS_METRICS_PASSWORD`
+unset and add these settings to `.env`. Recreate the container after editing.
+
+```dotenv
+ENABLE_PROMETHEUS_METRICS=true
+PROMETHEUS_ALLOW_PUBLIC=true
+PROMETHEUS_PORT=9091
+```
+
+Prometheus can now scrape `/metrics` on port `9091` without `basic_auth`.
+**Anyone who can reach public metrics can identify WireGuard.** The text
+endpoint also exposes client names, IP addresses, traffic and handshake
+times. Restrict network access to your monitoring system.
+
+### Choosing the metrics port
+
+Set `PROMETHEUS_PORT` to an integer from 1 to 65535 distinct from `PORT`
+(the dashboard port, default `51821`). With metrics enabled, an invalid
+or conflicting port causes a startup error. Both listeners bind to
+`WEBUI_HOST`.
+
+With Docker Compose, a scraper on the same Compose network can use
+`amnezia-wg-easy:9091` directly. For a scraper on the Docker host, uncomment
+the optional port mapping in [docker-compose.yml](./docker-compose.yml).
+With `docker run`, add `-p 127.0.0.1:9091:9091/tcp` to publish the default
+port on the host's loopback interface. Adjust both port numbers if you
+choose another port.
+
+### Basic Auth for Prometheus
+
+Set `ENABLE_PROMETHEUS_METRICS=true` and [generate a separate bcrypt hash](./How_to_generate_an_bcrypt_hash.md)
+for `PROMETHEUS_METRICS_PASSWORD`. This hash takes precedence over
+`PROMETHEUS_ALLOW_PUBLIC=true`. Configure Prometheus with the original
+metrics password in a file it can read. The server checks only the Basic
+Auth password. This example assumes an HTTPS reverse proxy forwarding
+`metrics.example.com` to the metrics port.
+
+```yaml
+scrape_configs:
+  - job_name: amneziawg
+    scheme: https
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["metrics.example.com:443"]
+    basic_auth:
+      username: prometheus
+      password_file: /etc/prometheus/secrets/metrics_password
+```
+
+See the [Prometheus configuration reference](https://prometheus.io/docs/prometheus/latest/configuration/configuration/)
+and [Grafana dashboard](https://grafana.com/grafana/dashboards/21733-wireguard/).
 
 ## Options
 
@@ -101,8 +242,9 @@ These options can be configured by setting environment variables using `-e KEY="
 |-------------------------------|-------------------|--------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `AWG_PROTOCOL_VERSION`        | Saved version / `2` | `3`                          | Select `1`, `2`, or `3` (AmneziaWG 3.1). Explicitly setting it also migrates an existing installation; see below. |
 | `PORT`                        | `51821`           | `6789`                         | TCP port for Web UI.                                                                                                                                                                                                     |
-| `WEBUI_HOST`                  | `0.0.0.0`         | `localhost`                    | IP address web UI binds to.                                                                                                                                                                                              |
-| `PASSWORD_HASH`               | -                 | `$2y$05$Ci...`                 | When set, requires a password when logging in to the Web UI. See [How to generate an bcrypt hash.md]("https://github.com/wg-easy/wg-easy/blob/master/How_to_generate_an_bcrypt_hash.md") for know how generate the hash. |
+| `WEBUI_HOST`                  | `0.0.0.0`         | `localhost`                    | Bind address for the Web UI and the dedicated metrics listener. |
+| `PASSWORD_HASH`               | Unset             | `$2b$12$…`                    | [Bcrypt hash](./How_to_generate_an_bcrypt_hash.md) required by default for the [dashboard and API](#web-ui-and-api-access). A malformed value disables the web listener. |
+| `DISABLE_AUTH`                | `false`           | `true`                         | Only the exact value `true` allows passwordless access, and only when `PASSWORD_HASH` is empty or absent. |
 | `WG_HOST`                     | -                 | `vpn.myserver.com`             | The public hostname of your VPN server.                                                                                                                                                                                  |
 | `WG_DEVICE`                   | `eth0`            | `ens6f0`                       | Ethernet device the wireguard traffic should be forwarded through.                                                                                                                                                       |
 | `WG_PORT`                     | `51820`           | `12345`                        | The public UDP port of your VPN server. WireGuard will listen on that (othwise default) inside the Docker container.                                                                                                     |
@@ -122,11 +264,13 @@ These options can be configured by setting environment variables using `-e KEY="
 | `UI_CHART_TYPE`               | `0`               | `1`                            | UI_CHART_TYPE=0 # Charts disabled, UI_CHART_TYPE=1 # Line chart, UI_CHART_TYPE=2 # Area chart, UI_CHART_TYPE=3 # Bar chart                                                                                               |
 | `DICEBEAR_TYPE`               | `false`           | `bottts`                       | see [dicebear types](https://www.dicebear.com/styles/)                                                                                                                                                                   |
 | `USE_GRAVATAR`                | `false`           | `true`                         | Use or not GRAVATAR service                                                                                                                                                                                              |
-| `WG_ENABLE_ONE_TIME_LINKS`    | `false`           | `true`                         | Enable display and generation of short one time download links (expire after 5 minutes)                                                                                                                                  |
-| `MAX_AGE`                     | `0`               | `1440`                         | The maximum age of Web UI sessions in minutes. `0` means that the session will exist until the browser is closed.                                                                                                        |
+| `WG_ENABLE_ONE_TIME_LINKS`    | `false`           | `true`                         | Allow short-lived client configuration links without a dashboard session. Cleanup runs every minute. |
+| `MAX_AGE`                     | `0`               | `1440`                         | Cookie lifetime in minutes when **Remember me** is selected. `0` hides the checkbox. |
 | `UI_ENABLE_SORT_CLIENTS`      | `false`           | `true`                         | Enable UI sort clients by name                                                                                                                                                                                           |
-| `ENABLE_PROMETHEUS_METRICS`   | `false`           | `true`                         | Enable Prometheus metrics `http://0.0.0.0:51821/metrics` and `http://0.0.0.0:51821/metrics/json`                                                                                                                         |
-| `PROMETHEUS_METRICS_PASSWORD` | -                 | `$2y$05$Ci...`                 | If set, Basic Auth is required when requesting metrics. See [How to generate an bcrypt hash.md]("https://github.com/wg-easy/wg-easy/blob/master/How_to_generate_an_bcrypt_hash.md") for know how generate the hash.      |
+| `ENABLE_PROMETHEUS_METRICS`   | `false`           | `true`                         | Enable [Prometheus metrics](#prometheus-metrics) at `/metrics` and `/metrics/json`. |
+| `PROMETHEUS_PORT`             | `9091`            | `9100`                         | Dedicated TCP port for metrics. Must differ from `PORT` when metrics are enabled. |
+| `PROMETHEUS_ALLOW_PUBLIC`     | `false`           | `true`                         | Set to `true` to allow anonymous access when the metrics password is unset. Does not enable the metrics server by itself. |
+| `PROMETHEUS_METRICS_PASSWORD` | Unset             | `$2b$12$…`                    | Bcrypt hash for metrics Basic Auth. Takes precedence over `PROMETHEUS_ALLOW_PUBLIC`. |
 | `JC`                          | `random`          | `5`                            | Junk packet count — number of packets with random data that are sent before the start of the session.                                                                                                                    |
 | `JMIN`                        | `50`              | `25`                           | Junk packet minimum size — minimum packet size for Junk packet. That is, all randomly generated packets will have a size no smaller than Jmin.                                                                           |
 | `JMAX`                        | `1000`            | `250`                          | Junk packet maximum size — maximum size for Junk packets.                                                                                                                                                                |
@@ -226,7 +370,70 @@ version 3. The Dockerfile already pins 3.1-compatible tools and userspace engine
 See the [upstream protocol documentation](https://github.com/amnezia-vpn/amneziawg-go/tree/v3.1.20261116#configuration)
 for parameter semantics.
 
+## Backup and restore
+
+Use **Backup** in the dashboard to download `wg0.json`. Store the file securely.
+It contains the server private key and may contain client private keys and
+pre-shared keys. **Restore** replaces the entire client list and server settings
+from the file. Save a current backup first. Keep the same `WG_DEFAULT_ADDRESS`
+and check any explicit [protocol overrides](#amneziawg-protocol-version) before
+restoring. The environment still supplies the host, ports and network hooks.
+
+The management API uses `GET /api/wireguard/backup` and
+`PUT /api/wireguard/restore`. Send `Content-Type: application/json` and a JSON
+object with the backup text in the `file` string. The **5 MiB limit** covers
+the entire encoded request, including JSON escaping. The server checks both
+the declared length and the incoming bytes. Invalid data returns `400`,
+oversized requests return `413`, and unsupported content types return `415`.
+
+The same checks run at startup and on changes. Legacy 1.x backups without
+`protocolVersion` and backups from 2.0 and 3.1 are supported. Unknown fields,
+invalid dates, invalid keys and incompatible protocol settings are rejected
+before migration. Keys must be nonzero 32-byte values in canonical Base64.
+Client names must contain non-whitespace text, fit within 128 UTF-16 code units and
+exclude control characters and line breaks. IDs may contain ASCII letters,
+digits, underscores and hyphens. Each client, including disabled clients,
+needs a unique public key and a unique IPv4 address from `.2` through `.254`
+in the configured `/24`. The server uses `.1`. For expiration dates use
+`YYYY-MM-DD` (end of day UTC) or clear the date for permanent access.
+
+### Storage and recovery
+
+Use one application instance per writable configuration directory. The volume
+must support file permissions, hard links and renames within the directory.
+The application enforces `0600` on `wg0.json` and `wg0.conf` and rejects
+symbolic links. It serializes changes, verifies both staged files and runs
+`wg-quick strip` before replacing either file. On a failed update it restores
+the previous files. If the update reached the VPN interface, the application
+also reapplies the live configuration captured before the update. API readers
+see the last successful configuration throughout.
+
+If the process stops during replacement, startup uses the protected
+`.wg0-transaction` directory to recover the previous pair. If rollback itself
+fails, check storage space and permissions, preserve that directory and
+restart the service. Verify client connectivity after recovery. If the saved
+JSON is invalid or missing while `wg0.conf` exists, startup stops. Restore a
+known-good `wg0.json` with the service stopped and start it again.
+
 ## Updating
+
+**Before upgrading**, download a backup and check the
+[storage and validation requirements](#backup-and-restore). For a software
+rollback, stop the service and restore the pre-upgrade configuration directory
+and environment with the previous image.
+
+**Upgrading a passwordless installation:** the Web UI now stays offline by
+default without a valid `PASSWORD_HASH`. Before updating, [generate a hash](./How_to_generate_an_bcrypt_hash.md)
+or explicitly [enable passwordless access](#web-ui-and-api-access). Existing
+valid hashes continue to work. A running VPN does not confirm that the Web UI
+started.
+
+Before upgrading a password-protected installation, check any integrations
+that read settings or poll `GET /api/session` anonymously. They now receive
+`401`. If you previously collected metrics on the Web UI port, move the
+scrape target to `PROMETHEUS_PORT` (default `9091`). Set
+`ENABLE_PROMETHEUS_METRICS=true` and configure [Basic Auth](#basic-auth-for-prometheus)
+or explicitly allow [public metrics](#public-metrics-with-a-password-protected-dashboard).
 
 To update to the latest version, simply run:
 

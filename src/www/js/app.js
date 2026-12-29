@@ -66,11 +66,7 @@ new Vue({
   i18n,
   data: {
     authenticated: null,
-    authenticating: false,
-    password: null,
     requiresPassword: null,
-    remember: false,
-    rememberMeEnabled: false,
 
     clients: null,
     clientsPersist: {},
@@ -93,8 +89,8 @@ new Vue({
 
     uiChartType: 0,
     avatarSettings: {
-      'dicebear': null,
-      'gravatar': false,
+      dicebear: null,
+      gravatar: false,
     },
     enableOneTimeLinks: false,
     enableSortClient: false,
@@ -207,7 +203,7 @@ new Vue({
         if (client.name.includes('@') && client.name.includes('.') && this.avatarSettings.gravatar) {
           client.avatar = `https://gravatar.com/avatar/${sha256(client.name.toLowerCase().trim())}.jpg`;
         } else if (this.avatarSettings.dicebear) {
-          client.avatar = `https://api.dicebear.com/9.x/${this.avatarSettings.dicebear}/svg?seed=${sha256(client.name.toLowerCase().trim())}`
+          client.avatar = `https://api.dicebear.com/9.x/${this.avatarSettings.dicebear}/svg?seed=${sha256(client.name.toLowerCase().trim())}`;
         }
 
         if (!this.clientsPersist[client.id]) {
@@ -267,38 +263,12 @@ new Vue({
         this.clients = sortByProperty(this.clients, 'name', this.sortClient);
       }
     },
-    login(e) {
-      e.preventDefault();
-
-      if (!this.password) return;
-      if (this.authenticating) return;
-
-      this.authenticating = true;
-      this.api.createSession({
-        password: this.password,
-        remember: this.remember,
-      })
-        .then(async () => {
-          const session = await this.api.getSession();
-          this.authenticated = session.authenticated;
-          this.requiresPassword = session.requiresPassword;
-          return this.refresh();
-        })
-        .catch((err) => {
-          alert(err.message || err.toString());
-        })
-        .finally(() => {
-          this.authenticating = false;
-          this.password = null;
-        });
-    },
     logout(e) {
       e.preventDefault();
 
       this.api.deleteSession()
         .then(() => {
-          this.authenticated = false;
-          this.clients = null;
+          window.location.reload();
         })
         .catch((err) => {
           alert(err.message || err.toString());
@@ -352,14 +322,10 @@ new Vue({
       e.preventDefault();
       const file = e.currentTarget.files.item(0);
       if (file) {
-        file.text()
-          .then((content) => {
-            this.api.restoreConfiguration(content)
-              .then((_result) => alert('The configuration was updated.'))
-              .catch((err) => alert(err.message || err.toString()))
-              .finally(() => this.refresh().catch(console.error));
-          })
-          .catch((err) => alert(err.message || err.toString()));
+        this.api.restoreConfiguration(file)
+          .then(() => alert('The configuration was updated.'))
+          .catch((err) => alert(err.message || err.toString()))
+          .finally(() => this.refresh().catch(console.error));
       } else {
         alert('Failed to load your file!');
       }
@@ -420,11 +386,6 @@ new Vue({
         alert(err.message || err.toString());
       });
 
-    this.api.getRememberMeEnabled()
-      .then((rememberMeEnabled) => {
-        this.rememberMeEnabled = rememberMeEnabled;
-      });
-
     setInterval(() => {
       this.refresh({
         updateCharts: this.updateCharts,
@@ -476,10 +437,10 @@ new Vue({
         this.avatarSettings = res;
       })
       .catch(() => {
-          this.avatarSettings = {
-            'dicebear': null,
-            'gravatar': false,
-          };
+        this.avatarSettings = {
+          dicebear: null,
+          gravatar: false,
+        };
       });
 
     Promise.resolve().then(async () => {

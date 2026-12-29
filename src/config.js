@@ -12,6 +12,7 @@ module.exports.RELEASE = version;
 module.exports.PORT = process.env.PORT || '51821';
 module.exports.WEBUI_HOST = process.env.WEBUI_HOST || '0.0.0.0';
 module.exports.PASSWORD_HASH = process.env.PASSWORD_HASH;
+module.exports.DISABLE_AUTH = process.env.DISABLE_AUTH === 'true';
 module.exports.MAX_AGE = parseInt(process.env.MAX_AGE, 10) * 1000 * 60 || 0;
 module.exports.WG_PATH = process.env.WG_PATH || '/etc/amnezia/amneziawg/';
 module.exports.WG_DEVICE = process.env.WG_DEVICE || 'eth0';
@@ -56,6 +57,17 @@ module.exports.WG_ENABLE_ONE_TIME_LINKS = process.env.WG_ENABLE_ONE_TIME_LINKS |
 module.exports.UI_ENABLE_SORT_CLIENTS = process.env.UI_ENABLE_SORT_CLIENTS || 'false';
 module.exports.WG_ENABLE_EXPIRES_TIME = process.env.WG_ENABLE_EXPIRES_TIME || 'false';
 module.exports.ENABLE_PROMETHEUS_METRICS = process.env.ENABLE_PROMETHEUS_METRICS || 'false';
+module.exports.PROMETHEUS_ALLOW_PUBLIC = process.env.PROMETHEUS_ALLOW_PUBLIC === 'true';
+const metricsPort = process.env.PROMETHEUS_PORT || '9091';
+if (module.exports.ENABLE_PROMETHEUS_METRICS === 'true') {
+  if (!/^\d+$/.test(metricsPort) || Number(metricsPort) < 1 || Number(metricsPort) > 65535) {
+    throw new Error('PROMETHEUS_PORT must be an integer from 1 to 65535');
+  }
+  if (Number(metricsPort) === Number(module.exports.PORT)) {
+    throw new Error('PROMETHEUS_PORT must be different from PORT');
+  }
+}
+module.exports.PROMETHEUS_PORT = Number(metricsPort);
 module.exports.PROMETHEUS_METRICS_PASSWORD = process.env.PROMETHEUS_METRICS_PASSWORD;
 
 module.exports.DICEBEAR_TYPE = process.env.DICEBEAR_TYPE || false;

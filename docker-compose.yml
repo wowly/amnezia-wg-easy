@@ -8,6 +8,8 @@ services:
     ports:
       - "${WG_PORT}:${WG_PORT}/udp"
       - "${PORT}:${PORT}/tcp"
+      # Optional host-local access to the dedicated metrics port.
+      # - "127.0.0.1:${PROMETHEUS_PORT:-9091}:${PROMETHEUS_PORT:-9091}/tcp"
     cap_add:
       - NET_ADMIN
       - SYS_MODULE

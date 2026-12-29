@@ -1,18 +1,17 @@
 'use strict';
 
-const fs = require('node:fs/promises');
-const path = require('path');
 const debug = require('debug')('WireGuard');
 const crypto = require('node:crypto');
 const QRCode = require('qrcode');
 const CRC32 = require('crc-32');
 
+const ConfigStore = require('./ConfigStore');
+const Validation = require('./Validation');
 const Util = require('./Util');
 const ServerError = require('./ServerError');
 const { applyProtocolVersion, renderV3Fields } = require('./AmneziaConfig');
 
 const {
-  WG_PATH,
   WG_HOST,
   WG_PORT,
   WG_CONFIG_PORT,
@@ -66,95 +65,91 @@ const renderAmneziaSignatures = (server) => renderOptionalConfigFields(server, [
   ['I5', 'i5'],
 ]);
 
+function prepareConfig(text) {
+  const config = Validation.parseJSON(text);
+  // Validate the source version before any migration can hide malformed fields.
+  try {
+    Validation.configuration(config);
+    applyProtocolVersion(config.server);
+    Validation.configuration(config);
+  } catch (error) {
+    if (error instanceof ServerError) throw error;
+    throw new ServerError(error.message, 400);
+  }
+  return config;
+}
+
+function findClient(config, id) {
+  Validation.clientId(id);
+  if (!Object.hasOwn(config.clients, id)) throw new ServerError('Client not found', 404);
+  return config.clients[id];
+}
+
 module.exports = class WireGuard {
 
+  #changes = Promise.resolve();
+
   async __buildConfig() {
-    this.__configPromise = Promise.resolve().then(async () => {
-      if (!WG_HOST) {
-        throw new Error('WG_HOST Environment Variable Not Set!');
-      }
+    if (!WG_HOST) throw new Error('WG_HOST Environment Variable Not Set!');
+    const saved = await ConfigStore.load();
+    if (saved !== null) return prepareConfig(saved);
 
-      debug('Loading configuration...');
-      let config;
-      let fresh = false;
-      try {
-        config = await fs.readFile(path.join(WG_PATH, 'wg0.json'), 'utf8');
-        config = JSON.parse(config);
-        debug('Configuration loaded.');
-      } catch (err) {
-        if (err.code !== 'ENOENT') throw err;
-        fresh = true;
-        const privateKey = await Util.exec('wg genkey');
-        const publicKey = await Util.exec(`echo ${privateKey} | wg pubkey`, {
-          log: 'echo ***hidden*** | wg pubkey',
-        });
-        const address = WG_DEFAULT_ADDRESS.replace('x', '1');
+    const { privateKey, publicKey } = await Util.generateKeys();
+    const address = WG_DEFAULT_ADDRESS.replace('x', '1');
 
-        config = {
-          server: {
-            protocolVersion: 2,
-            privateKey,
-            publicKey,
-            address,
-            jc: JC,
-            jmin: JMIN,
-            jmax: JMAX,
-            s1: S1,
-            s2: S2,
-            s3: S3,
-            s4: S4,
-            h1: H1,
-            h2: H2,
-            h3: H3,
-            h4: H4,
-            i1: I1,
-            i2: I2,
-            i3: I3,
-            i4: I4,
-            i5: I5,
-          },
-          clients: {},
-        };
-        debug('Configuration generated.');
-      }
-
-      applyProtocolVersion(config.server, fresh);
-      return config;
-    });
-
-    return this.__configPromise;
+    const config = {
+      server: {
+        protocolVersion: 2,
+        privateKey,
+        publicKey,
+        address,
+        jc: JC,
+        jmin: JMIN,
+        jmax: JMAX,
+        s1: S1,
+        s2: S2,
+        s3: S3,
+        s4: S4,
+        h1: H1,
+        h2: H2,
+        h3: H3,
+        h4: H4,
+        i1: I1,
+        i2: I2,
+        i3: I3,
+        i4: I4,
+        i5: I5,
+      },
+      clients: {},
+    };
+    applyProtocolVersion(config.server, true);
+    Validation.configuration(config);
+    return config;
   }
 
   async getConfig() {
-    if (!this.__configPromise) {
-      const config = await this.__buildConfig();
-
-      await this.__saveConfig(config);
-      await Util.exec('wg-quick down wg0').catch(() => {});
-      await Util.exec('wg-quick up wg0').catch((err) => {
-        if (err && err.message && err.message.includes('Cannot find device "wg0"')) {
-          throw new Error('WireGuard exited with the error: Cannot find device "wg0"\nThis usually means that your host\'s kernel does not support WireGuard!');
-        }
-
-        throw err;
-      });
-      // await Util.exec(`iptables -t nat -A POSTROUTING -s ${WG_DEFAULT_ADDRESS.replace('x', '0')}/24 -o ' + WG_DEVICE + ' -j MASQUERADE`);
-      // await Util.exec('iptables -A INPUT -p udp -m udp --dport 51820 -j ACCEPT');
-      // await Util.exec('iptables -A FORWARD -i wg0 -j ACCEPT');
-      // await Util.exec('iptables -A FORWARD -o wg0 -j ACCEPT');
-      await this.__syncConfig();
-    }
-
+    this.__configPromise ??= this.__buildConfig().then(async (config) => {
+      await this.__saveConfig(config, true);
+      return config;
+    });
     return this.__configPromise;
   }
 
-  async saveConfig() {
-    const config = await this.getConfig();
-    await this.__saveConfig(config);
-    await this.__syncConfig();
+  // Readers continue to see the last committed version during a write.
+  async #change(edit) {
+    const operation = this.#changes.then(async () => {
+      const current = await this.getConfig();
+      const next = await edit(structuredClone(current));
+      if (!next) return;
+      await this.__saveConfig(next);
+      this.__configPromise = Promise.resolve(next);
+    });
+    this.#changes = operation.catch(() => {});
+    return operation;
   }
 
-  async __saveConfig(config) {
+  async __saveConfig(config, startup = false) {
+    Validation.configuration(config);
     let result = `
 # Note: Do not edit this file directly.
 # Your changes will be overwritten!
@@ -192,20 +187,7 @@ ${client.preSharedKey ? `PresharedKey = ${client.preSharedKey}\n` : ''
 }AllowedIPs = ${client.address}/32`;
     }
 
-    debug('Config saving...');
-    await fs.writeFile(path.join(WG_PATH, 'wg0.json'), JSON.stringify(config, false, 2), {
-      mode: 0o660,
-    });
-    await fs.writeFile(path.join(WG_PATH, 'wg0.conf'), result, {
-      mode: 0o600,
-    });
-    debug('Config saved.');
-  }
-
-  async __syncConfig() {
-    debug('Config syncing...');
-    await Util.exec('wg syncconf wg0 <(wg-quick strip wg0)');
-    debug('Config synced.');
+    await ConfigStore.save(config, result, startup);
   }
 
   async getClients() {
@@ -218,13 +200,13 @@ ${client.preSharedKey ? `PresharedKey = ${client.preSharedKey}\n` : ''
       publicKey: client.publicKey,
       createdAt: new Date(client.createdAt),
       updatedAt: new Date(client.updatedAt),
-      expiredAt: client.expiredAt !== null
+      expiredAt: client.expiredAt != null
         ? new Date(client.expiredAt)
         : null,
       allowedIPs: client.allowedIPs,
       oneTimeLink: client.oneTimeLink ?? null,
       oneTimeLinkExpiresAt: client.oneTimeLinkExpiresAt ?? null,
-      downloadableConfig: 'privateKey' in client,
+      downloadableConfig: !!client.privateKey,
       persistentKeepalive: null,
       latestHandshakeAt: null,
       transferRx: null,
@@ -233,9 +215,7 @@ ${client.preSharedKey ? `PresharedKey = ${client.preSharedKey}\n` : ''
     }));
 
     // Loop WireGuard status
-    const dump = await Util.exec('wg show wg0 dump', {
-      log: false,
-    });
+    const dump = await Util.exec('wg show wg0 dump');
     dump
       .trim()
       .split('\n')
@@ -268,18 +248,12 @@ ${client.preSharedKey ? `PresharedKey = ${client.preSharedKey}\n` : ''
   }
 
   async getClient({ clientId }) {
-    const config = await this.getConfig();
-    const client = config.clients[clientId];
-    if (!client) {
-      throw new ServerError(`Client Not Found: ${clientId}`, 404);
-    }
-
-    return client;
+    return findClient(await this.getConfig(), clientId);
   }
 
   async getClientConfiguration({ clientId }) {
     const config = await this.getConfig();
-    const client = await this.getClient({ clientId });
+    const client = findClient(config, clientId);
 
     return `
 [Interface]
@@ -314,156 +288,91 @@ Endpoint = ${WG_HOST}:${WG_CONFIG_PORT}`;
     });
   }
 
-  async createClient({ name, expiredDate }) {
-    if (!name) {
-      throw new Error('Missing: Name');
-    }
-
-    const config = await this.getConfig();
-
-    const privateKey = await Util.exec('wg genkey');
-    const publicKey = await Util.exec(`echo ${privateKey} | wg pubkey`, {
-      log: 'echo ***hidden*** | wg pubkey',
-    });
-    const preSharedKey = await Util.exec('wg genpsk');
-
-    // Calculate next IP
-    let address;
-    for (let i = 2; i < 255; i++) {
-      const client = Object.values(config.clients).find((client) => {
-        return client.address === WG_DEFAULT_ADDRESS.replace('x', i);
-      });
-
-      if (!client) {
-        address = WG_DEFAULT_ADDRESS.replace('x', i);
-        break;
-      }
-    }
-
-    if (!address) {
-      throw new Error('Maximum number of clients reached.');
-    }
-    // Create Client
+  async createClient({ name, expiredDate = null }) {
+    Validation.name(name);
+    const expiredAt = Validation.expiration(expiredDate);
     const id = crypto.randomUUID();
-    const client = {
-      id,
-      name,
-      address,
-      privateKey,
-      publicKey,
-      preSharedKey,
+    let client;
+    await this.#change(async (config) => {
+      const used = new Set(Object.values(config.clients).map((entry) => entry.address));
+      let address;
+      for (let i = 2; i < 255; i++) {
+        const candidate = WG_DEFAULT_ADDRESS.replace('x', i);
+        if (!used.has(candidate)) {
+          address = candidate;
+          break;
+        }
+      }
+      if (!address) throw new ServerError('Maximum number of clients reached.', 409);
 
-      createdAt: new Date(),
-      updatedAt: new Date(),
-      expiredAt: null,
-      enabled: true,
-    };
-    if (expiredDate) {
-      client.expiredAt = new Date(expiredDate);
-      client.expiredAt.setHours(23);
-      client.expiredAt.setMinutes(59);
-      client.expiredAt.setSeconds(59);
-    }
-    config.clients[id] = client;
-
-    await this.saveConfig();
-
+      client = {
+        id,
+        name,
+        address,
+        ...await Util.generateKeys(),
+        preSharedKey: await Util.exec('wg genpsk'),
+        createdAt: new Date(),
+        updatedAt: new Date(),
+        expiredAt,
+        enabled: true,
+      };
+      config.clients[id] = client;
+      return config;
+    });
     return client;
   }
 
   async deleteClient({ clientId }) {
-    const config = await this.getConfig();
-
-    if (config.clients[clientId]) {
+    Validation.clientId(clientId);
+    return this.#change((config) => {
+      if (!Object.hasOwn(config.clients, clientId)) return;
       delete config.clients[clientId];
-      await this.saveConfig();
-    }
+      return config;
+    });
+  }
+
+  async #updateClient(clientId, fields) {
+    return this.#change((config) => {
+      Object.assign(findClient(config, clientId), fields, { updatedAt: new Date() });
+      return config;
+    });
   }
 
   async enableClient({ clientId }) {
-    const client = await this.getClient({ clientId });
-
-    client.enabled = true;
-    client.updatedAt = new Date();
-
-    await this.saveConfig();
+    return this.#updateClient(clientId, { enabled: true });
   }
 
   async generateOneTimeLink({ clientId }) {
-    const client = await this.getClient({ clientId });
     const key = `${clientId}-${Math.floor(Math.random() * 1000)}`;
-    client.oneTimeLink = Math.abs(CRC32.str(key)).toString(16);
-    client.oneTimeLinkExpiresAt = new Date(Date.now() + 5 * 60 * 1000);
-    client.updatedAt = new Date();
-    await this.saveConfig();
+    return this.#updateClient(clientId, {
+      oneTimeLink: Math.abs(CRC32.str(key)).toString(16),
+      oneTimeLinkExpiresAt: new Date(Date.now() + 5 * 60 * 1000),
+    });
   }
 
   async eraseOneTimeLink({ clientId }) {
-    const client = await this.getClient({ clientId });
-    // client.oneTimeLink = null;
-    client.oneTimeLinkExpiresAt = new Date(Date.now() + 10 * 1000);
-    client.updatedAt = new Date();
-    await this.saveConfig();
+    return this.#updateClient(clientId, { oneTimeLinkExpiresAt: new Date(Date.now() + 10 * 1000) });
   }
 
   async disableClient({ clientId }) {
-    const client = await this.getClient({ clientId });
-
-    client.enabled = false;
-    client.updatedAt = new Date();
-
-    await this.saveConfig();
+    return this.#updateClient(clientId, { enabled: false });
   }
 
   async updateClientName({ clientId, name }) {
-    const client = await this.getClient({ clientId });
-
-    client.name = name;
-    client.updatedAt = new Date();
-
-    await this.saveConfig();
+    return this.#updateClient(clientId, { name });
   }
 
   async updateClientAddress({ clientId, address }) {
-    const client = await this.getClient({ clientId });
-
-    if (!Util.isValidIPv4(address)) {
-      throw new ServerError(`Invalid Address: ${address}`, 400);
-    }
-
-    client.address = address;
-    client.updatedAt = new Date();
-
-    await this.saveConfig();
+    return this.#updateClient(clientId, { address });
   }
 
   async updateClientExpireDate({ clientId, expireDate }) {
-    const client = await this.getClient({ clientId });
-
-    if (expireDate) {
-      client.expiredAt = new Date(expireDate);
-      client.expiredAt.setHours(23);
-      client.expiredAt.setMinutes(59);
-      client.expiredAt.setSeconds(59);
-    } else {
-      client.expiredAt = null;
-    }
-    client.updatedAt = new Date();
-
-    await this.saveConfig();
+    return this.#updateClient(clientId, { expiredAt: Validation.expiration(expireDate) });
   }
 
-  async __reloadConfig() {
-    await this.__buildConfig();
-    await this.__syncConfig();
-  }
-
-  async restoreConfiguration(config) {
-    debug('Starting configuration restore process.');
-    const _config = JSON.parse(config);
-    await this.__saveConfig(_config);
-    await this.__reloadConfig();
-    debug('Configuration restore process completed.');
+  async restoreConfiguration(text) {
+    const config = prepareConfig(text);
+    return this.#change(() => config);
   }
 
   async backupConfiguration() {
@@ -476,39 +385,39 @@ Endpoint = ${WG_HOST}:${WG_CONFIG_PORT}`;
 
   // Shutdown wireguard
   async Shutdown() {
+    await this.#changes;
     await Util.exec('wg-quick down wg0').catch(() => {});
   }
 
   async cronJobEveryMinute() {
-    const config = await this.getConfig();
-    let needSaveConfig = false;
-    // Expires Feature
-    if (WG_ENABLE_EXPIRES_TIME === 'true') {
-      for (const client of Object.values(config.clients)) {
-        if (client.enabled !== true) continue;
-        if (client.expiredAt !== null && new Date() > new Date(client.expiredAt)) {
-          debug(`Client ${client.id} expired.`);
-          needSaveConfig = true;
-          client.enabled = false;
-          client.updatedAt = new Date();
+    return this.#change((config) => {
+      let needSaveConfig = false;
+      // Expires Feature
+      if (WG_ENABLE_EXPIRES_TIME === 'true') {
+        for (const client of Object.values(config.clients)) {
+          if (client.enabled !== true) continue;
+          if (client.expiredAt != null && new Date() > new Date(client.expiredAt)) {
+            debug(`Client ${client.id} expired.`);
+            needSaveConfig = true;
+            client.enabled = false;
+            client.updatedAt = new Date();
+          }
         }
       }
-    }
-    // One Time Link Feature
-    if (WG_ENABLE_ONE_TIME_LINKS === 'true') {
-      for (const client of Object.values(config.clients)) {
-        if (client.oneTimeLink !== null && new Date() > new Date(client.oneTimeLinkExpiresAt)) {
-          debug(`Client ${client.id} One Time Link expired.`);
-          needSaveConfig = true;
-          client.oneTimeLink = null;
-          client.oneTimeLinkExpiresAt = null;
-          client.updatedAt = new Date();
+      // One Time Link Feature
+      if (WG_ENABLE_ONE_TIME_LINKS === 'true') {
+        for (const client of Object.values(config.clients)) {
+          if (client.oneTimeLink !== null && new Date() > new Date(client.oneTimeLinkExpiresAt)) {
+            debug(`Client ${client.id} One Time Link expired.`);
+            needSaveConfig = true;
+            client.oneTimeLink = null;
+            client.oneTimeLinkExpiresAt = null;
+            client.updatedAt = new Date();
+          }
         }
       }
-    }
-    if (needSaveConfig) {
-      await this.saveConfig();
-    }
+      return needSaveConfig ? config : null;
+    });
   }
 
   async getMetrics() {

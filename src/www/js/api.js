@@ -16,6 +16,11 @@ class API {
         : undefined,
     });
 
+    if (res.status === 401) {
+      window.location.reload();
+      throw new Error('Unauthorized');
+    }
+
     if (res.status === 204) {
       return undefined;
     }
@@ -23,7 +28,7 @@ class API {
     const json = await res.json();
 
     if (!res.ok) {
-      throw new Error(json.error || res.statusText);
+      throw new Error(json.error || json.statusMessage || res.statusText);
     }
 
     return json;
@@ -40,13 +45,6 @@ class API {
     return this.call({
       method: 'get',
       path: '/lang',
-    });
-  }
-
-  async getRememberMeEnabled() {
-    return this.call({
-      method: 'get',
-      path: '/remember-me',
     });
   }
 
@@ -89,14 +87,6 @@ class API {
     return this.call({
       method: 'get',
       path: '/session',
-    });
-  }
-
-  async createSession({ password, remember }) {
-    return this.call({
-      method: 'post',
-      path: '/session',
-      body: { password, remember },
     });
   }
 
@@ -184,7 +174,11 @@ class API {
     });
   }
 
-  async restoreConfiguration(file) {
+  async restoreConfiguration(backup) {
+    const limit = 5 * 1024 * 1024;
+    if (backup.size > limit) throw new Error('Backup request exceeds 5 MiB.');
+    const file = await backup.text();
+    if (new Blob([JSON.stringify({ file })]).size > limit) throw new Error('Backup request exceeds 5 MiB.');
     return this.call({
       method: 'put',
       path: '/wireguard/restore',

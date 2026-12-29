@@ -1,44 +1,70 @@
-# wg-password
+# Generate a bcrypt password hash
 
-`wg-password` (wgpw) is a script that generates bcrypt password hashes for use with `wg-easy`, enhancing security by requiring passwords.
+Use the bundled `wgpw` helper to generate `PASSWORD_HASH` for the
+[Web UI and API](./README.md#web-ui-and-api-access). To require
+[Basic Auth for Prometheus](./README.md#basic-auth-for-prometheus), run it
+again with a different password to generate `PROMETHEUS_METRICS_PASSWORD`.
+Leave that variable unset for [public metrics](./README.md#public-metrics-with-a-password-protected-dashboard).
+Setting a metrics password overrides `PROMETHEUS_ALLOW_PUBLIC=true`.
+Metrics are disabled by default and use a [dedicated port](./README.md#choosing-the-metrics-port)
+independent of dashboard sessions.
 
-## Features
+## Generate the hash
 
-- Generate bcrypt password hashes.
-- Easily integrate with `wg-easy` to enforce password requirements.
-
-## Usage with Docker
-
-To generate a bcrypt password hash using docker, run the following command :
-
-```bash
-docker run -it ghcr.io/wowly/amnezia-wg-easy wgpw YOUR_PASSWORD
-PASSWORD_HASH='$2b$12$coPqCsPtcFO.Ab99xylBNOW4.Iu7OOA2/ZIboHN6/oyxca3MWo7fW' // literally YOUR_PASSWORD
-```
-
-If a password is not provided, the tool will prompt you for one :
+Run the helper interactively so the password stays out of your shell history.
 
 ```bash
-docker run -it ghcr.io/wg-easy/wg-easy wgpw
-Enter your password:      // hidden prompt, type in your password
-PASSWORD_HASH='$2b$12$coPqCsPtcFO.Ab99xylBNOW4.Iu7OOA2/ZIboHN6/oyxca3MWo7fW'
+docker run --rm -it ghcr.io/wowly/amnezia-wg-easy wgpw
 ```
 
-**Important** : make sure to enclose your password in **single quotes** when you run `docker run` command :
+Enter the password at the hidden prompt. The helper prints one assignment
+in the following format. The example is abbreviated. Copy the full line
+from your terminal.
+
+```dotenv
+PASSWORD_HASH='$2b$12$…'
+```
+
+Keep the original password for signing in. The server checks the format of
+`PASSWORD_HASH` at startup. It accepts complete 60-character bcrypt hashes
+with a `$2a$`, `$2b$` or `$2y$` prefix and a two-digit cost from `04` to `31`.
+The helper uses cost `12`. A successful format check cannot confirm which
+password you used.
+
+By default, a missing or empty hash leaves the Web UI and API offline.
+A malformed hash, including the abbreviated example above, always keeps
+the web port closed. See [Web UI and API access](./README.md#web-ui-and-api-access)
+for the explicit passwordless option and recovery steps.
+
+## Docker Compose
+
+The supplied [Compose file](./docker-compose.yml) reads `.env` via `env_file`.
+
+1. Replace the existing `PASSWORD_HASH` line in `.env` with the helper's output.
+2. For separate metrics credentials, set `ENABLE_PROMETHEUS_METRICS=true`.
+   Paste the second assignment on a new line and change only its name to
+   `PROMETHEUS_METRICS_PASSWORD`.
+3. Recreate the container to load the updated values. Existing dashboard
+   sessions end when the server restarts.
+
+Keep the single quotes and each `$` exactly as printed. Compose reads
+[single-quoted values literally](https://docs.docker.com/compose/how-tos/environment-variables/variable-interpolation/).
+The repository tracks `.env`, so keep deployment-specific values out of commits.
+
+## Docker run
+
+In the [installation command](./README.md#2-run-amneziawg-easy), replace the
+entire `PASSWORD_HASH='YOUR_ADMIN_PASSWORD_HASH'` assignment after `-e` with
+the helper's output. Keep the single quotes to preserve the dollar signs.
+
+To enable metrics with a separate password, add the following arguments
+before the image name. Substitute the full second hash.
 
 ```bash
-$ echo $2b$12$coPqCsPtcF <-- not correct
-b2
-$ echo "$2b$12$coPqCsPtcF" <-- not correct
-b2
-$ echo '$2b$12$coPqCsPtcF' <-- correct
-$2b$12$coPqCsPtcF
+-e ENABLE_PROMETHEUS_METRICS=true \
+-e PROMETHEUS_PORT=9091 \
+-e PROMETHEUS_METRICS_PASSWORD='$2b$12$…' \
 ```
 
-**Important** : Please note: don't wrap the generated hash password in single quotes when you use `docker-compose.yml`. Instead, replace each `$` symbol with two `$$` symbols. For example:
-
-```yaml
-- PASSWORD_HASH=$$2y$$10$$hBCoykrB95WSzuV4fafBzOHWKu9sbyVa34GJr8VV5R/pIelfEMYyG
-```
-
-This hash is for the password 'foobar123', obtained using the command `docker run ghcr.io/wg-easy/wg-easy wgpw foobar123` and then inserted an additional `$` before each existing `$` symbol.
+Configure the Prometheus client with the original metrics password in
+`basic_auth.password_file`. Only the server uses the bcrypt hash.
