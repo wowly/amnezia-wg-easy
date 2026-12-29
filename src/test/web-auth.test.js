@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const { once } = require('node:events');
 const { readdir } = require('node:fs/promises');
-const { createServer } = require('node:http');
+const { createServer, Server: HttpServer } = require('node:http');
 const { spawnSync } = require('node:child_process');
 const { join } = require('node:path');
 const test = require('node:test');
@@ -11,6 +11,7 @@ const bcrypt = require('bcryptjs');
 const { toNodeListener } = require('h3');
 
 process.env.PASSWORD_HASH = bcrypt.hashSync('test-password', 4);
+delete process.env.DISABLE_AUTH;
 process.env.LANG = 'en';
 process.env.MAX_AGE = '15';
 process.env.PORT = '51821';
@@ -62,6 +63,81 @@ async function checkGuest(path, status, options) {
   assert.doesNotMatch(body, markers, path);
   return body;
 }
+
+test('only DISABLE_AUTH=true explicitly opts out of mandatory authentication', () => {
+  assert.equal(settings.DISABLE_AUTH, false);
+  for (const value of ['', 'false', '1', 'yes', 'TRUE', 'true']) {
+    const result = spawnSync(process.execPath, ['-e', 'console.log(require("./config").DISABLE_AUTH)'], {
+      cwd: join(__dirname, '..'),
+      env: { ...process.env, DISABLE_AUTH: value },
+      encoding: 'utf8',
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), String(value === 'true'));
+  }
+});
+
+test('missing or empty admin hash leaves the web port closed and VPN maintenance running', ({ mock }) => {
+  const errors = mock.method(console, 'error', () => {});
+  const listenCalls = mock.method(HttpServer.prototype, 'listen', () => {});
+  // Keep the first maintenance run pending so it cannot schedule a timer.
+  const maintenance = mock.method(WireGuard, 'cronJobEveryMinute', () => new Promise(() => {}));
+  for (const hash of [undefined, '']) {
+    const instance = new Server({ ...settings, PASSWORD_HASH: hash });
+    assert.equal(instance.app, undefined);
+    instance.start();
+  }
+  assert.equal(listenCalls.mock.callCount(), 0);
+  assert.equal(maintenance.mock.callCount(), 2);
+  assert.equal(errors.mock.callCount(), 2);
+  assert.match(errors.mock.calls[0].arguments[0], /PASSWORD_HASH is missing or empty/);
+});
+
+test('a malformed admin hash never enables passwordless access or appears in logs', ({ mock }) => {
+  const errors = mock.method(console, 'error', () => {});
+  const hash = settings.PASSWORD_HASH;
+  const invalidHashes = [
+    'YOUR_ADMIN_PASSWORD_HASH', ' ', 'plain-text-secret', hash.slice(1), `${hash}\n`,
+    `$2x${hash.slice(3)}`, hash.replace('$04$', '$03$'), hash.replace('$04$', '$32$'),
+    `${hash.slice(0, -1)}!`, `${hash.slice(0, -1)}B`, `${hash.slice(0, 28)}B${hash.slice(29)}`,
+  ];
+  for (const invalid of invalidHashes) {
+    for (const disableAuth of [false, true]) {
+      const instance = new Server({ ...settings, PASSWORD_HASH: invalid, DISABLE_AUTH: disableAuth });
+      assert.equal(instance.app, undefined);
+    }
+  }
+  assert.equal(errors.mock.callCount(), invalidHashes.length * 2);
+  for (const call of errors.mock.calls) {
+    assert.deepEqual(call.arguments, ['Web UI and API disabled. PASSWORD_HASH is not a valid bcrypt hash. Generate one with wgpw.']);
+  }
+});
+
+test('a valid bcrypt hash requires login even if DISABLE_AUTH is true', async () => {
+  for (const prefix of ['2a', '2b', '2y']) {
+    const hash = `$${prefix}${settings.PASSWORD_HASH.slice(3)}`;
+    const instance = new Server({ ...settings, PASSWORD_HASH: hash, DISABLE_AUTH: true });
+    const ui = await listen(instance.app);
+    assert.match(await (await ui('/')).text(), /Sign In/);
+    assert.equal((await ui('/api/session')).status, 401);
+    const login = await ui('/', { method: 'POST', body: new URLSearchParams({ password: 'test-password' }) });
+    assert.equal(login.status, 303);
+    assert.ok(login.headers.get('set-cookie'));
+  }
+});
+
+test('explicit passwordless mode opens the dashboard and API only with no hash', async ({ mock }) => {
+  const warnings = mock.method(console, 'warn', () => {});
+  for (const hash of [undefined, '']) {
+    const instance = new Server({ ...settings, PASSWORD_HASH: hash, DISABLE_AUTH: true });
+    const ui = await listen(instance.app);
+    assert.match(await (await ui('/')).text(), /AmneziaWG/);
+    assert.deepEqual(await (await ui('/api/session')).json(), { requiresPassword: false, authenticated: true });
+    assert.equal((await ui('/api/wireguard/client')).status, 200);
+  }
+  assert.equal(warnings.mock.callCount(), 2);
+  assert.match(warnings.mock.calls[0].arguments[0], /DISABLE_AUTH=true/);
+});
 
 test('every language has a non-empty incorrect password message', () => {
   for (const [language, labels] of Object.entries(messages)) {
@@ -211,7 +287,9 @@ test('only the exact value true can enable the metrics listener', () => {
   }
 });
 
-test('missing metrics credentials keep the listener closed regardless of the admin password', () => {
+test('missing metrics credentials keep the listener closed regardless of the admin password', ({ mock }) => {
+  mock.method(console, 'warn', () => {});
+  mock.method(console, 'error', () => {});
   for (const password of [settings.PASSWORD_HASH, '']) {
     const instance = new Server({ ...metricsSettings, PASSWORD_HASH: password });
     assert.equal(instance.metricsApp, undefined);
@@ -270,10 +348,12 @@ test('metrics ignore valid admin sessions and only accept their own Basic Auth p
   assert.equal((await metrics('/metrics', { headers: credentials })).status, 200);
 });
 
-test('a metrics password overrides public access even with a passwordless dashboard', async () => {
+test('a metrics password overrides public access even with a passwordless dashboard', async ({ mock }) => {
+  mock.method(console, 'warn', () => {});
   const instance = new Server({
     ...metricsSettings,
     PASSWORD_HASH: '',
+    DISABLE_AUTH: true,
     PROMETHEUS_ALLOW_PUBLIC: true,
     PROMETHEUS_METRICS_PASSWORD: metricsHash,
   });
@@ -284,4 +364,24 @@ test('a metrics password overrides public access even with a passwordless dashbo
     assert.match(response.headers.get('www-authenticate'), /^Basic /);
     assert.equal((await metrics(path, { headers: basicAuth('metrics-password') })).status, 200);
   }
+});
+
+test('a disabled dashboard does not disable or weaken separate Prometheus authentication', async ({ mock }) => {
+  mock.method(console, 'error', () => {});
+  const instance = new Server({
+    ...metricsSettings,
+    PASSWORD_HASH: 'invalid',
+    PROMETHEUS_METRICS_PASSWORD: metricsHash,
+  });
+  assert.equal(instance.app, undefined);
+  const listenCalls = mock.method(HttpServer.prototype, 'listen', () => {});
+  mock.method(WireGuard, 'cronJobEveryMinute', () => new Promise(() => {}));
+  instance.start();
+  assert.equal(listenCalls.mock.callCount(), 1);
+  assert.equal(listenCalls.mock.calls[0].arguments[0], settings.PROMETHEUS_PORT);
+  listenCalls.mock.restore();
+  const metrics = await listen(instance.metricsApp);
+  assert.equal((await metrics('/metrics')).status, 401);
+  assert.equal((await metrics('/metrics', { headers: basicAuth('metrics-password') })).status, 200);
+  assert.equal((await metrics('/api/session')).status, 404);
 });

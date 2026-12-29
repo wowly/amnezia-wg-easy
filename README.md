@@ -57,9 +57,10 @@ First [generate a bcrypt hash](./How_to_generate_an_bcrypt_hash.md). Replace
 `YOUR_SERVER_IP` with your public IP or DNS name and `YOUR_ADMIN_PASSWORD_HASH`
 with the full hash. Keep the single quotes around the hash.
 
-**If `PASSWORD_HASH` is missing or empty, anyone who can reach the Web UI
-can manage clients and download backups containing private keys.** A nonempty
-placeholder enables the sign-in form but will not accept your password.
+**The Web UI requires a valid bcrypt hash by default.** Replace the placeholder
+before starting the container. A missing, empty or malformed hash leaves the
+dashboard and API offline. The VPN and independently configured Prometheus
+server can still run. See [Web UI and API access](#web-ui-and-api-access).
 
 ```bash
 docker run -d \
@@ -88,6 +89,11 @@ The example stores configuration files in `~/.amnezia-wg-easy`. With
 [Docker Compose](./docker-compose.yml), replace the placeholders in `.env`
 before starting the service. Compose stores configuration files in `./config`.
 
+The root `npm start` and `npm run sudostart` scripts pass the exported
+`PASSWORD_HASH` and `DISABLE_AUTH` environment variables to Docker. When
+running from `src/`, `npm run serve-with-password` uses the exported
+`PASSWORD_HASH` and forces `DISABLE_AUTH=false`.
+
 The Web UI serves HTTP on TCP port `51821` by default. Both examples publish
 this port on all host interfaces. Restrict access to a trusted network or use
 an HTTPS reverse proxy and block direct external access to the HTTP port.
@@ -98,7 +104,33 @@ handshake-flood protection under load.** See the [3.1 option details below](#amn
 
 ## Web UI and API access
 
-With `PASSWORD_HASH` set, open `/` or `/index.html` to sign in. The server
+At startup the server checks the format of `PASSWORD_HASH` before opening
+the Web UI port. The same port serves the management API and client
+download links. If it stays closed, check the container logs for
+`Web UI and API disabled`, correct the settings and recreate the container.
+The log identifies the setting without printing its value.
+
+| `PASSWORD_HASH` | `DISABLE_AUTH` | Web UI and API |
+| --- | --- | --- |
+| Valid bcrypt hash | Any value | Password required |
+| Missing or empty | Unset or any value except `true` | Port closed |
+| Missing or empty | `true` | Open without authentication |
+| Malformed, including the example placeholder | Any value | Port closed |
+
+For intentional passwordless access on a trusted network, replace the
+existing assignments in `.env` with the following lines.
+
+```dotenv
+PASSWORD_HASH=
+DISABLE_AUTH=true
+```
+
+**Anyone who can reach this port can then manage VPN clients and download
+backups containing private keys.** This setting does not change Prometheus
+access. To restore authentication, set a valid hash and remove `DISABLE_AUTH`
+or set it to `false`.
+
+With a valid `PASSWORD_HASH`, open `/` or `/index.html` to sign in. The server
 returns a standalone form with no product name, dashboard assets or external
 requests. `LANG` selects the language, including the incorrect password message.
 English is the default.
@@ -137,8 +169,8 @@ listener closed even if you set a port, a password or public access.
 
 Metrics use a dedicated HTTP port (`9091` by default). It serves only
 `GET /metrics` (Prometheus text) and `GET /metrics/json` (JSON). The dashboard
-port returns `404` for both paths, even after sign-in. The metrics server
-ignores dashboard cookies and `PASSWORD_HASH`. Signing in or out has no
+port, when running, returns `404` for both paths, even after sign-in. The metrics
+server ignores dashboard cookies, `DISABLE_AUTH` and `PASSWORD_HASH`. Signing in or out has no
 effect on metric collection.
 
 | `ENABLE_PROMETHEUS_METRICS` | `PROMETHEUS_METRICS_PASSWORD` | `PROMETHEUS_ALLOW_PUBLIC` | Result |
@@ -211,7 +243,8 @@ These options can be configured by setting environment variables using `-e KEY="
 | `AWG_PROTOCOL_VERSION`        | Saved version / `2` | `3`                          | Select `1`, `2`, or `3` (AmneziaWG 3.1). Explicitly setting it also migrates an existing installation; see below. |
 | `PORT`                        | `51821`           | `6789`                         | TCP port for Web UI.                                                                                                                                                                                                     |
 | `WEBUI_HOST`                  | `0.0.0.0`         | `localhost`                    | Bind address for the Web UI and the dedicated metrics listener. |
-| `PASSWORD_HASH`               | Unset             | `$2b$12$…`                    | [Bcrypt hash](./How_to_generate_an_bcrypt_hash.md) for the [dashboard and API](#web-ui-and-api-access). Missing or empty values allow public access. |
+| `PASSWORD_HASH`               | Unset             | `$2b$12$…`                    | [Bcrypt hash](./How_to_generate_an_bcrypt_hash.md) required by default for the [dashboard and API](#web-ui-and-api-access). A malformed value disables the web listener. |
+| `DISABLE_AUTH`                | `false`           | `true`                         | Only the exact value `true` allows passwordless access, and only when `PASSWORD_HASH` is empty or absent. |
 | `WG_HOST`                     | -                 | `vpn.myserver.com`             | The public hostname of your VPN server.                                                                                                                                                                                  |
 | `WG_DEVICE`                   | `eth0`            | `ens6f0`                       | Ethernet device the wireguard traffic should be forwarded through.                                                                                                                                                       |
 | `WG_PORT`                     | `51820`           | `12345`                        | The public UDP port of your VPN server. WireGuard will listen on that (othwise default) inside the Docker container.                                                                                                     |
@@ -338,6 +371,12 @@ See the [upstream protocol documentation](https://github.com/amnezia-vpn/amnezia
 for parameter semantics.
 
 ## Updating
+
+**Upgrading a passwordless installation:** the Web UI now stays offline by
+default without a valid `PASSWORD_HASH`. Before updating, [generate a hash](./How_to_generate_an_bcrypt_hash.md)
+or explicitly [enable passwordless access](#web-ui-and-api-access). Existing
+valid hashes continue to work. A running VPN does not confirm that the Web UI
+started.
 
 Before upgrading a password-protected installation, check any integrations
 that read settings or poll `GET /api/session` anonymously. They now receive

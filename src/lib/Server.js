@@ -39,6 +39,18 @@ const notFound = (event) => {
 
 const isPasswordValid = (password, hash) => typeof password === 'string' && !!hash && bcrypt.compareSync(password, hash);
 
+// Check the format without running a password comparison at startup.
+const isBcryptHash = (hash) => {
+  if (typeof hash !== 'string' || hash.length !== 60) return false;
+  const match = /^\$2[aby]\$(?:0[4-9]|[12]\d|3[01])\$([./A-Za-z0-9]{22})([./A-Za-z0-9]{31})$/.exec(hash);
+  if (!match) return false;
+
+  // The salt and checksum must both use canonical bcrypt base64.
+  const [, salt, checksum] = match;
+  return bcrypt.encodeBase64(bcrypt.decodeBase64(salt, 16), 16) === salt
+    && bcrypt.encodeBase64(bcrypt.decodeBase64(checksum, 23), 23) === checksum;
+};
+
 // Metrics have their own listener and never install the dashboard session middleware.
 const createMetricsApp = (passwordHash) => {
   const app = createApp();
@@ -75,6 +87,7 @@ module.exports = class Server {
       WEBUI_HOST,
       RELEASE,
       PASSWORD_HASH,
+      DISABLE_AUTH,
       MAX_AGE,
       LANG,
       UI_TRAFFIC_STATS,
@@ -90,12 +103,8 @@ module.exports = class Server {
       USE_GRAVATAR,
     } = settings;
 
-    const requiresPassword = !!PASSWORD_HASH;
-
     this.port = PORT;
     this.host = WEBUI_HOST;
-    const app = createApp();
-    this.app = app;
 
     if (ENABLE_PROMETHEUS_METRICS === 'true') {
       if (PROMETHEUS_METRICS_PASSWORD || PROMETHEUS_ALLOW_PUBLIC) {
@@ -107,6 +116,25 @@ module.exports = class Server {
       }
     }
 
+    // A bad dashboard configuration must not stop metrics or VPN maintenance.
+    const requiresPassword = !!PASSWORD_HASH;
+    if (requiresPassword && !isBcryptHash(PASSWORD_HASH)) {
+      // eslint-disable-next-line no-console
+      console.error('Web UI and API disabled. PASSWORD_HASH is not a valid bcrypt hash. Generate one with wgpw.');
+      return;
+    }
+    if (!requiresPassword) {
+      if (DISABLE_AUTH !== true) {
+        // eslint-disable-next-line no-console
+        console.error('Web UI and API disabled. PASSWORD_HASH is missing or empty. Generate one with wgpw.');
+        return;
+      }
+      // eslint-disable-next-line no-console
+      console.warn('DISABLE_AUTH=true. The Web UI and API are accessible without a password.');
+    }
+
+    const app = createApp();
+    this.app = app;
     app.use(noStore);
     app.use(fromNodeMiddleware(expressSession({
       secret: crypto.randomBytes(256).toString('hex'),
@@ -397,8 +425,10 @@ module.exports = class Server {
   }
 
   start() {
-    createServer(toNodeListener(this.app)).listen(this.port, this.host);
-    debug(`Listening on http://${this.host}:${this.port}`);
+    if (this.app) {
+      createServer(toNodeListener(this.app)).listen(this.port, this.host);
+      debug(`Listening on http://${this.host}:${this.port}`);
+    }
     if (this.metricsApp) {
       createServer(toNodeListener(this.metricsApp)).listen(this.metricsPort, this.host);
       debug(`Metrics listening on http://${this.host}:${this.metricsPort}`);

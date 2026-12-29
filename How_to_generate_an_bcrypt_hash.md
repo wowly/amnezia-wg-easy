@@ -25,8 +25,16 @@ from your terminal.
 PASSWORD_HASH='$2b$12$…'
 ```
 
-Keep the original password for signing in. The server stores its bcrypt hash.
-An empty or missing `PASSWORD_HASH` makes the dashboard and API public.
+Keep the original password for signing in. The server checks the format of
+`PASSWORD_HASH` at startup. It accepts complete 60-character bcrypt hashes
+with a `$2a$`, `$2b$` or `$2y$` prefix and a two-digit cost from `04` to `31`.
+The helper uses cost `12`. A successful format check cannot confirm which
+password you used.
+
+By default, a missing or empty hash leaves the Web UI and API offline.
+A malformed hash, including the abbreviated example above, always keeps
+the web port closed. See [Web UI and API access](./README.md#web-ui-and-api-access)
+for the explicit passwordless option and recovery steps.
 
 ## Docker Compose
 
