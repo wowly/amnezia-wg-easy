@@ -28,7 +28,7 @@ class API {
     const json = await res.json();
 
     if (!res.ok) {
-      throw new Error(json.error || res.statusText);
+      throw new Error(json.error || json.statusMessage || res.statusText);
     }
 
     return json;
@@ -174,7 +174,11 @@ class API {
     });
   }
 
-  async restoreConfiguration(file) {
+  async restoreConfiguration(backup) {
+    const limit = 5 * 1024 * 1024;
+    if (backup.size > limit) throw new Error('Backup request exceeds 5 MiB.');
+    const file = await backup.text();
+    if (new Blob([JSON.stringify({ file })]).size > limit) throw new Error('Backup request exceeds 5 MiB.');
     return this.call({
       method: 'put',
       path: '/wireguard/restore',

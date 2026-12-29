@@ -385,3 +385,40 @@ test('a disabled dashboard does not disable or weaken separate Prometheus authen
   assert.equal((await metrics('/metrics', { headers: basicAuth('metrics-password') })).status, 200);
   assert.equal((await metrics('/api/session')).status, 404);
 });
+
+test('authenticated restore bounds declared and streamed JSON before calling WireGuard', async ({ mock }) => {
+  const restore = mock.method(WireGuard, 'restoreConfiguration', async () => {});
+  const send = (body, type = 'application/json') => request('/api/wireguard/restore', {
+    method: 'PUT',
+    headers: { authorization: 'test-password', 'content-type': type },
+    body,
+    duplex: 'half',
+  });
+  const oversized = ' '.repeat(5 * 1024 * 1024 + 1);
+  assert.equal((await send(oversized)).status, 413);
+  async function* chunks() {
+    yield oversized.slice(0, -1);
+    yield ' ';
+  }
+  assert.equal((await send(chunks())).status, 413);
+  assert.equal((await send('{}', 'text/plain')).status, 415);
+  for (const invalid of ['{"privateKey":"secret"', 'null', '{}', '{"file":{}}']) {
+    const response = await send(invalid);
+    assert.equal(response.status, 400);
+    assert.doesNotMatch(await response.text(), /secret/);
+  }
+  assert.equal(restore.mock.callCount(), 0);
+  assert.equal((await send(JSON.stringify({ file: 'test' }))).status, 200);
+  assert.deepEqual(restore.mock.calls[0].arguments, ['test']);
+});
+
+test('rejects invalid client identifiers before lookup, download or change', async () => {
+  for (const [path, method] of [['toString/qrcode.svg', 'GET'], ['constructor/configuration', 'GET'],
+    ['__proto__', 'DELETE'], ['prototype/enable', 'POST'], ['bad.id/address', 'PUT']]) {
+    const response = await request(`/api/wireguard/client/${path}`, {
+      method,
+      headers: { authorization: 'test-password' },
+    });
+    assert.equal(response.status, 400, path);
+  }
+});

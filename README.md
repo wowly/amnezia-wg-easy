@@ -370,7 +370,57 @@ version 3. The Dockerfile already pins 3.1-compatible tools and userspace engine
 See the [upstream protocol documentation](https://github.com/amnezia-vpn/amneziawg-go/tree/v3.1.20261116#configuration)
 for parameter semantics.
 
+## Backup and restore
+
+Use **Backup** in the dashboard to download `wg0.json`. Store the file securely.
+It contains the server private key and may contain client private keys and
+pre-shared keys. **Restore** replaces the entire client list and server settings
+from the file. Save a current backup first. Keep the same `WG_DEFAULT_ADDRESS`
+and check any explicit [protocol overrides](#amneziawg-protocol-version) before
+restoring. The environment still supplies the host, ports and network hooks.
+
+The management API uses `GET /api/wireguard/backup` and
+`PUT /api/wireguard/restore`. Send `Content-Type: application/json` and a JSON
+object with the backup text in the `file` string. The **5 MiB limit** covers
+the entire encoded request, including JSON escaping. The server checks both
+the declared length and the incoming bytes. Invalid data returns `400`,
+oversized requests return `413`, and unsupported content types return `415`.
+
+The same checks run at startup and on changes. Legacy 1.x backups without
+`protocolVersion` and backups from 2.0 and 3.1 are supported. Unknown fields,
+invalid dates, invalid keys and incompatible protocol settings are rejected
+before migration. Keys must be nonzero 32-byte values in canonical Base64.
+Client names must contain non-whitespace text, fit within 128 UTF-16 code units and
+exclude control characters and line breaks. IDs may contain ASCII letters,
+digits, underscores and hyphens. Each client, including disabled clients,
+needs a unique public key and a unique IPv4 address from `.2` through `.254`
+in the configured `/24`. The server uses `.1`. For expiration dates use
+`YYYY-MM-DD` (end of day UTC) or clear the date for permanent access.
+
+### Storage and recovery
+
+Use one application instance per writable configuration directory. The volume
+must support file permissions, hard links and renames within the directory.
+The application enforces `0600` on `wg0.json` and `wg0.conf` and rejects
+symbolic links. It serializes changes, verifies both staged files and runs
+`wg-quick strip` before replacing either file. On a failed update it restores
+the previous files. If the update reached the VPN interface, the application
+also reapplies the live configuration captured before the update. API readers
+see the last successful configuration throughout.
+
+If the process stops during replacement, startup uses the protected
+`.wg0-transaction` directory to recover the previous pair. If rollback itself
+fails, check storage space and permissions, preserve that directory and
+restart the service. Verify client connectivity after recovery. If the saved
+JSON is invalid or missing while `wg0.conf` exists, startup stops. Restore a
+known-good `wg0.json` with the service stopped and start it again.
+
 ## Updating
+
+**Before upgrading**, download a backup and check the
+[storage and validation requirements](#backup-and-restore). For a software
+rollback, stop the service and restore the pre-upgrade configuration directory
+and environment with the previous image.
 
 **Upgrading a passwordless installation:** the Web UI now stays offline by
 default without a valid `PASSWORD_HASH`. Before updating, [generate a hash](./How_to_generate_an_bcrypt_hash.md)

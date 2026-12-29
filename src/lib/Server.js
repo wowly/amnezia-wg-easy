@@ -25,8 +25,37 @@ const {
 } = require('h3');
 
 const WireGuard = require('../services/WireGuard');
+const Validation = require('./Validation');
+const ServerError = require('./ServerError');
 const renderLogin = require('./LoginPage');
 const config = require('../config');
+
+function clientIdParam(event) {
+  return Validation.clientId(getRouterParam(event, 'clientId'));
+}
+
+async function readBackup(event) {
+  const { req } = event.node;
+  const rejectLargeBody = () => {
+    // Drain without buffering so clients can receive 413 while uploading.
+    req.resume();
+    throw new ServerError('Backup request exceeds 5 MiB', 413);
+  };
+  if (Number(req.headers['content-length']) > Validation.MAX_RESTORE_BYTES) rejectLargeBody();
+  if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] || '')) {
+    throw new ServerError('Expected JSON', 415);
+  }
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    size += chunk.length;
+    if (size > Validation.MAX_RESTORE_BYTES) rejectLargeBody();
+    chunks.push(chunk);
+  }
+  const body = Validation.parseJSON(Buffer.concat(chunks).toString('utf8'));
+  if (typeof body?.file !== 'string') throw new ServerError('Invalid backup', 400);
+  return body.file;
+}
 
 const noStore = defineEventHandler((event) => {
   setHeader(event, 'Cache-Control', 'private, no-store');
@@ -75,7 +104,12 @@ const createMetricsApp = (passwordHash) => {
 };
 
 const cronJobEveryMinute = async () => {
-  await WireGuard.cronJobEveryMinute();
+  try {
+    await WireGuard.cronJobEveryMinute();
+  } catch {
+    // eslint-disable-next-line no-console
+    console.error('VPN maintenance failed. Retrying in one minute.');
+  }
   setTimeout(cronJobEveryMinute, 60 * 1000);
 };
 
@@ -268,13 +302,13 @@ module.exports = class Server {
         return WireGuard.getClients();
       }))
       .get('/api/wireguard/client/:clientId/qrcode.svg', defineEventHandler(async (event) => {
-        const clientId = getRouterParam(event, 'clientId');
+        const clientId = clientIdParam(event);
         const svg = await WireGuard.getClientQRCodeSVG({ clientId });
         setHeader(event, 'Content-Type', 'image/svg+xml');
         return svg;
       }))
       .get('/api/wireguard/client/:clientId/configuration', defineEventHandler(async (event) => {
-        const clientId = getRouterParam(event, 'clientId');
+        const clientId = clientIdParam(event);
         const client = await WireGuard.getClient({ clientId });
         const config = await WireGuard.getClientConfiguration({ clientId });
         const configName = client.name
@@ -287,21 +321,17 @@ module.exports = class Server {
         return config;
       }))
       .post('/api/wireguard/client', defineEventHandler(async (event) => {
-        const { name } = await readBody(event);
-        const { expiredDate } = await readBody(event);
+        const { name, expiredDate } = await readBody(event) || {};
         await WireGuard.createClient({ name, expiredDate });
         return { success: true };
       }))
       .delete('/api/wireguard/client/:clientId', defineEventHandler(async (event) => {
-        const clientId = getRouterParam(event, 'clientId');
+        const clientId = clientIdParam(event);
         await WireGuard.deleteClient({ clientId });
         return { success: true };
       }))
       .post('/api/wireguard/client/:clientId/enable', defineEventHandler(async (event) => {
-        const clientId = getRouterParam(event, 'clientId');
-        if (clientId === '__proto__' || clientId === 'constructor' || clientId === 'prototype') {
-          throw createError({ status: 403 });
-        }
+        const clientId = clientIdParam(event);
         await WireGuard.enableClient({ clientId });
         return { success: true };
       }))
@@ -312,45 +342,30 @@ module.exports = class Server {
             message: 'Invalid state',
           });
         }
-        const clientId = getRouterParam(event, 'clientId');
-        if (clientId === '__proto__' || clientId === 'constructor' || clientId === 'prototype') {
-          throw createError({ status: 403 });
-        }
+        const clientId = clientIdParam(event);
         await WireGuard.generateOneTimeLink({ clientId });
         return { success: true };
       }))
       .post('/api/wireguard/client/:clientId/disable', defineEventHandler(async (event) => {
-        const clientId = getRouterParam(event, 'clientId');
-        if (clientId === '__proto__' || clientId === 'constructor' || clientId === 'prototype') {
-          throw createError({ status: 403 });
-        }
+        const clientId = clientIdParam(event);
         await WireGuard.disableClient({ clientId });
         return { success: true };
       }))
       .put('/api/wireguard/client/:clientId/name', defineEventHandler(async (event) => {
-        const clientId = getRouterParam(event, 'clientId');
-        if (clientId === '__proto__' || clientId === 'constructor' || clientId === 'prototype') {
-          throw createError({ status: 403 });
-        }
-        const { name } = await readBody(event);
+        const clientId = clientIdParam(event);
+        const { name } = await readBody(event) || {};
         await WireGuard.updateClientName({ clientId, name });
         return { success: true };
       }))
       .put('/api/wireguard/client/:clientId/address', defineEventHandler(async (event) => {
-        const clientId = getRouterParam(event, 'clientId');
-        if (clientId === '__proto__' || clientId === 'constructor' || clientId === 'prototype') {
-          throw createError({ status: 403 });
-        }
-        const { address } = await readBody(event);
+        const clientId = clientIdParam(event);
+        const { address } = await readBody(event) || {};
         await WireGuard.updateClientAddress({ clientId, address });
         return { success: true };
       }))
       .put('/api/wireguard/client/:clientId/expireDate', defineEventHandler(async (event) => {
-        const clientId = getRouterParam(event, 'clientId');
-        if (clientId === '__proto__' || clientId === 'constructor' || clientId === 'prototype') {
-          throw createError({ status: 403 });
-        }
-        const { expireDate } = await readBody(event);
+        const clientId = clientIdParam(event);
+        const { expireDate } = await readBody(event) || {};
         await WireGuard.updateClientExpireDate({ clientId, expireDate });
         return { success: true };
       }));
@@ -386,7 +401,7 @@ module.exports = class Server {
         return config;
       }))
       .put('/api/wireguard/restore', defineEventHandler(async (event) => {
-        const { file } = await readBody(event);
+        const file = await readBackup(event);
         await WireGuard.restoreConfiguration(file);
         return { success: true };
       }));

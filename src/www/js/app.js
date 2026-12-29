@@ -322,14 +322,10 @@ new Vue({
       e.preventDefault();
       const file = e.currentTarget.files.item(0);
       if (file) {
-        file.text()
-          .then((content) => {
-            this.api.restoreConfiguration(content)
-              .then((_result) => alert('The configuration was updated.'))
-              .catch((err) => alert(err.message || err.toString()))
-              .finally(() => this.refresh().catch(console.error));
-          })
-          .catch((err) => alert(err.message || err.toString()));
+        this.api.restoreConfiguration(file)
+          .then(() => alert('The configuration was updated.'))
+          .catch((err) => alert(err.message || err.toString()))
+          .finally(() => this.refresh().catch(console.error));
       } else {
         alert('Failed to load your file!');
       }

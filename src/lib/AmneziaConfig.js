@@ -16,6 +16,32 @@ const v3Fields = [
   ['DisableCookies', 'disableCookies', 'DISABLE_COOKIES'],
 ];
 
+function validateV3Fields(server) {
+  for (const [, field] of v3Fields) {
+    if (server[field] !== undefined && !['string', 'number'].includes(typeof server[field])) {
+      throw new Error('Invalid AmneziaWG 3.1 field');
+    }
+  }
+  const key = Buffer.from(typeof server.headerProtectionKey === 'string' ? server.headerProtectionKey : '', 'base64');
+  if (key.length !== 32 || key.toString('base64') !== server.headerProtectionKey || key.every((byte) => byte === 0)) {
+    throw new Error('HEADER_PROTECTION_KEY must be a nonzero 32-byte base64 key');
+  }
+
+  for (const [name, field] of v3Fields.slice(1, 7)) {
+    if (server[field] === undefined) continue;
+    const match = /^(\d{1,5})(?:-(\d{1,5}))?$/.exec(String(server[field]));
+    if (!match || Number(match[1]) > Number(match[2] ?? match[1]) || Number(match[2] ?? match[1]) > 65535) {
+      throw new Error(`${name} must be an integer or ascending range between 0 and 65535`);
+    }
+  }
+  for (const [name, field] of v3Fields.slice(7)) {
+    if (server[field] === undefined) continue;
+    if (!['0', '1', 'on', 'off'].includes(String(server[field]))) {
+      throw new Error(`${name} must be 0, 1, on, or off`);
+    }
+  }
+}
+
 // Without an explicit selection, keep existing installations on their saved protocol.
 const applyProtocolVersion = (server, fresh = false) => {
   const selected = defaults.AWG_PROTOCOL_VERSION;
@@ -54,29 +80,14 @@ const applyProtocolVersion = (server, fresh = false) => {
     if (process.env[env] !== undefined) server[key] = process.env[env];
   }
   server.headerProtectionKey ??= crypto.randomBytes(32).toString('base64');
-  const key = Buffer.from(server.headerProtectionKey, 'base64');
-  if (key.length !== 32 || key.toString('base64') !== server.headerProtectionKey || key.every((byte) => byte === 0)) {
-    throw new Error('HEADER_PROTECTION_KEY must be a nonzero 32-byte base64 key');
-  }
   server.contentPaddingAddition ??= '0-64';
-
-  for (const [name, field] of v3Fields.slice(1, 7)) {
-    if (server[field] === undefined) continue;
-    const match = /^(\d+)(?:-(\d+))?$/.exec(String(server[field]));
-    if (!match || Number(match[1]) > Number(match[2] ?? match[1]) || Number(match[2] ?? match[1]) > 65535) {
-      throw new Error(`${name} must be an integer or ascending range between 0 and 65535`);
-    }
-  }
-  for (const [name, field] of v3Fields.slice(7)) {
-    if (server[field] === undefined) continue;
-    if (!['0', '1', 'on', 'off'].includes(String(server[field]))) {
-      throw new Error(`${name} must be 0, 1, on, or off`);
-    }
-  }
+  validateV3Fields(server);
 };
 
 const renderV3Fields = (server) => (server.protocolVersion === 3 ? v3Fields
   .filter(([, key]) => server[key] !== undefined)
   .map(([name, key]) => `${name} = ${server[key]}\n`).join('') : '');
 
-module.exports = { applyProtocolVersion, renderV3Fields };
+module.exports = {
+  applyProtocolVersion, renderV3Fields, validateV3Fields, v2Fields, v3Fields,
+};
